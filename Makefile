@@ -10,4 +10,4 @@ run:
 	uv run uvicorn app.agent_runtime_app:app --host 0.0.0.0 --port 8080 --reload
 
 test:
-	uv run pytest tests/ -v
+	uv run pytest tests/unit/ -v

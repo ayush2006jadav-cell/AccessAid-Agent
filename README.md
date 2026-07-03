@@ -168,7 +168,7 @@ Check in UI:    Terminal log shows: {"severity":"CRITICAL","event":"INJECTION_DE
    git add .
    git commit -m "Initial commit: accessaid-agent ADK agent"
    git branch -M main
-   git remote add origin https://github.com/<your-username>/accessaid-agent.git
+   git remote add origin https://github.com/ayush2006jadav-cell/accessaid-agent.git
    git push -u origin main
    ```
 

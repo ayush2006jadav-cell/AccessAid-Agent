@@ -24,14 +24,21 @@ if not audit_logger.handlers:
     audit_logger.addHandler(_h)
 
 
-def _audit(severity: str, event: str, detail: str = "", ctx_state: dict = None) -> None:
+def _audit(severity: str, event: str, detail: str = "", ctx_state = None) -> None:
     """Emit a structured JSON audit log entry."""
+    state_keys = []
+    if ctx_state:
+        if hasattr(ctx_state, "to_dict"):
+            state_keys = list(ctx_state.to_dict().keys())
+        elif hasattr(ctx_state, "keys"):
+            state_keys = list(ctx_state.keys())
+            
     record = {
         "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
         "severity": severity,          # INFO | WARNING | CRITICAL
         "event": event,
         "detail": detail,
-        "state_keys": list(ctx_state.keys()) if ctx_state else [],
+        "state_keys": state_keys,
     }
     audit_logger.info(json.dumps(record))
 
@@ -178,13 +185,37 @@ Combine their results into a final accessible report that lists:
 async def security_checkpoint(ctx: Context, node_input: str):
     """
     PHASE 4 Security Checkpoint — sits between START and orchestrator.
-    Performs:
-      1. PII scrubbing (emails, phones, SSN, cards, IDs, DOB, IPs)
-      2. Prompt injection detection (keywords)
-      3. Domain-specific content-length / consent rule
-      4. Structured JSON audit log on every decision
-    Routes: SAFE → orchestrator_node | BLOCKED → security_violation_node
+
+    Routes:
+      SAFE     → orchestrator_node      (first-pass, clean new document)
+      AWAITING → human_approval_node    (resume after orchestrator completed)
+      BLOCKED  → security_violation_node (injection or policy violation)
+
+    Uses ctx.state['workflow_stage'] to distinguish first-pass from resume.
     """
+    stage = ctx.state.get("workflow_stage", "new")
+
+    # ── Resume path: orchestrator already ran, go to HITL ─────────────────────
+    if stage == "awaiting_approval":
+        _audit(
+            severity="INFO",
+            event="SECURITY_CHECKPOINT_RESUME",
+            detail="Orchestrator complete. Resuming at human approval node.",
+            ctx_state=ctx.state,
+        )
+        return "AWAITING"
+
+    # ── Re-generate path: human rejected, re-run orchestrator ─────────────────
+    if stage == "regenerate":
+        _audit(
+            severity="INFO",
+            event="SECURITY_CHECKPOINT_REGENERATE",
+            detail="Human rejected report. Re-running orchestrator.",
+            ctx_state=ctx.state,
+        )
+        return "SAFE"
+
+    # ── First-pass path: brand new document input ─────────────────────────────
     # 1. PII Scrubbing
     clean_input, redactions = _scrub_pii(node_input)
     if redactions:
@@ -205,7 +236,7 @@ async def security_checkpoint(ctx: Context, node_input: str):
         )
         return "BLOCKED"
 
-    # 3. Domain-specific rule: content length / consent
+    # 3. Domain-specific content length rule
     passed, reason = _check_content_policy(clean_input)
     if not passed:
         _audit(
@@ -216,9 +247,10 @@ async def security_checkpoint(ctx: Context, node_input: str):
         )
         return "BLOCKED"
 
-    # 4. All checks passed
+    # 4. All checks passed — persist sanitised input
     ctx.state["raw_input"] = clean_input
     ctx.state["pii_redacted"] = bool(redactions)
+    ctx.state["workflow_stage"] = "new"
     _audit(
         severity="INFO",
         event="SECURITY_CHECKPOINT_PASSED",
@@ -248,6 +280,8 @@ async def orchestrator_node(ctx: Context, node_input: str):
     raw_input = ctx.state.get("raw_input", node_input)
     result = await ctx.run_node(orchestrator_agent, node_input=raw_input)
     ctx.state["accessibility_report"] = result
+    # Signal that we are now waiting for human approval on the next turn
+    ctx.state["workflow_stage"] = "awaiting_approval"
     _audit(
         severity="INFO",
         event="ORCHESTRATOR_COMPLETE",
@@ -257,29 +291,32 @@ async def orchestrator_node(ctx: Context, node_input: str):
     return result
 
 
-@node(rerun_on_resume=True)
+@node
 async def human_approval_node(ctx: Context, node_input: str):
-    user_response = ctx.resume_inputs.get("approval_response")
-    if user_response is None:
-        report = ctx.state.get("accessibility_report", node_input)
-        _audit(
-            severity="INFO",
-            event="HITL_PAUSE",
-            detail="Awaiting human verification of accessibility report.",
-            ctx_state=ctx.state,
-        )
-        yield RequestInput(
-            interrupt_id="approval_response",
-            message=(
-                f"--- Human Verification Required ---\n"
-                f"AccessAid has generated an accessibility report.\n\n"
-                f"{report}\n\n"
-                "Reply 'approve' to accept and finalize, or 'reject' to regenerate."
-            )
-        )
-        return
+    report = ctx.state.get("accessibility_report", node_input)
+    _audit(
+        severity="INFO",
+        event="HITL_PAUSE",
+        detail="Awaiting human verification of accessibility report.",
+        ctx_state=ctx.state,
+    )
+    # Ask the human for their decision — stored in state so the next turn can read it
+    approval_prompt = (
+        f"--- ✋ Human Verification Required ---\n"
+        f"AccessAid has generated an accessibility report.\n\n"
+        f"{report}\n\n"
+        "Please review the above report.\n"
+        "Type 'approve' to finalize and deliver, or 'reject' to regenerate."
+    )
+    # Store stage as 'awaiting_approval' so next user message routes here again
+    ctx.state["workflow_stage"] = "awaiting_approval"
+    return approval_prompt
 
-    decision = str(user_response).strip().lower()
+
+@node
+async def human_decision_node(ctx: Context, node_input: str):
+    """Reads the user's 'approve'/'reject' decision and routes accordingly."""
+    decision = str(node_input).strip().lower()
     _audit(
         severity="INFO",
         event="HITL_DECISION",
@@ -287,15 +324,19 @@ async def human_approval_node(ctx: Context, node_input: str):
         ctx_state=ctx.state,
     )
     if decision == "approve":
-        yield "approved"
+        ctx.state["workflow_stage"] = "done"
+        return "approved"
     else:
-        yield "rejected"
+        # Reset stage so security_checkpoint routes back to orchestrator
+        ctx.state["workflow_stage"] = "regenerate"
+        return "rejected"
 
 
 @node
 async def final_output_node(ctx: Context, node_input: str):
     report = ctx.state.get("accessibility_report", "No report generated.")
     pii_note = " (PII was detected and redacted from your input.)" if ctx.state.get("pii_redacted") else ""
+    ctx.state["workflow_stage"] = "done"
     _audit(
         severity="INFO",
         event="FINAL_OUTPUT_DELIVERED",
@@ -310,9 +351,14 @@ accessaid_workflow = Workflow(
     name="accessaid_workflow",
     edges=[
         ("START", security_checkpoint),
-        (security_checkpoint, {"SAFE": orchestrator_node, "BLOCKED": security_violation_node}),
+        (security_checkpoint, {
+            "SAFE":     orchestrator_node,
+            "AWAITING": human_approval_node,
+            "BLOCKED":  security_violation_node,
+        }),
         (orchestrator_node, human_approval_node),
-        (human_approval_node, {"approved": final_output_node, "rejected": orchestrator_node}),
+        (human_approval_node, human_decision_node),
+        (human_decision_node, {"approved": final_output_node, "rejected": security_checkpoint}),
     ]
 )
 
